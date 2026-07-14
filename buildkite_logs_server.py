@@ -19,18 +19,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-# Try to import mcp, but allow graceful fallback for testing
-try:
-    from mcp.server.models import InitializationOptions
-    from mcp.types import (
-        Tool,
-        TextContent,
-        ToolResponse,
-    )
-    import mcp.server.stdio
-except ImportError:
-    # Fallback for development/testing
-    pass
+import anyio
+from mcp.server import Server
+from mcp.server.lowlevel.server import NotificationOptions
+from mcp.server.models import InitializationOptions
+from mcp.server.stdio import stdio_server
+from mcp.types import Tool, TextContent
 
 
 def distill_log_text(text: str) -> str:
@@ -183,89 +177,60 @@ def process_tool_call(name: str, arguments: dict) -> str:
         return f"Error: {str(e)}"
 
 
-class BuildkiteLogsServer:
-    """MCP Server for Buildkite logs."""
-    
-    def __init__(self):
-        self.server = mcp.server.stdio.stdio_server(self.handle_init, self.handle_call_tool, self.handle_list_tools, self.handle_get_tool)
-    
-    async def handle_init(self, options: InitializationOptions) -> dict:
-        """Handle initialization."""
-        return {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {
-                "name": "buildkite-logs",
-                "version": "1.0.0",
+server = Server("buildkite-logs")
+
+
+@server.list_tools()
+async def list_tools() -> list[Tool]:
+    return [
+        Tool(
+            name="download_and_distill_buildkite_log",
+            description="Download a Buildkite job log and return distilled content (noise removed)",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "The Buildkite job ID (UUID format)"},
+                    "org": {"type": "string", "description": "Organization name (default: chef)"},
+                    "pipeline": {"type": "string", "description": "Pipeline name (default: chef-chef-chef-18-validate-adhoc)"},
+                },
+                "required": ["job_id"],
             },
-        }
-    
-    async def handle_list_tools(self) -> list[Tool]:
-        """List available tools."""
-        return [
-            Tool(
-                name="download_and_distill_buildkite_log",
-                description="Download a Buildkite job log and return distilled content (noise removed)",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "job_id": {
-                            "type": "string",
-                            "description": "The Buildkite job ID (UUID format)",
-                        },
-                        "org": {
-                            "type": "string",
-                            "description": "Organization name (default: chef)",
-                        },
-                        "pipeline": {
-                            "type": "string",
-                            "description": "Pipeline name (default: chef-chef-chef-18-validate-adhoc)",
-                        },
-                    },
-                    "required": ["job_id"],
+        ),
+        Tool(
+            name="distill_buildkite_log_text",
+            description="Distill raw log text by removing noise (timestamps, UUIDs, progress bars, etc)",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Raw log text to distill"},
                 },
-            ),
-            Tool(
-                name="distill_buildkite_log_text",
-                description="Distill raw log text by removing noise (timestamps, UUIDs, progress bars, etc)",
-                inputSchema={
-                    "type": "object",
-                    "properties": {
-                        "text": {
-                            "type": "string",
-                            "description": "Raw log text to distill",
-                        },
-                    },
-                    "required": ["text"],
-                },
-            ),
-        ]
-    
-    async def handle_get_tool(self, name: str) -> Tool | None:
-        """Get a specific tool."""
-        tools = await self.handle_list_tools()
-        for tool in tools:
-            if tool.name == name:
-                return tool
-        return None
-    
-    async def handle_call_tool(self, name: str, arguments: dict) -> list[ToolResponse]:
-        """Handle a tool call."""
-        result = process_tool_call(name, arguments)
-        return [ToolResponse(type="text", text=result)]
-    
-    async def run(self):
-        """Run the server."""
-        await self.server
+                "required": ["text"],
+            },
+        ),
+    ]
 
 
-def main():
-    """Entry point."""
-    import asyncio
-    
-    server = BuildkiteLogsServer()
-    asyncio.run(server.run())
+@server.call_tool()
+async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+    result = process_tool_call(name, arguments)
+    return [TextContent(type="text", text=result)]
+
+
+async def main():
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream,
+            write_stream,
+            InitializationOptions(
+                server_name="buildkite-logs",
+                server_version="1.0.0",
+                capabilities=server.get_capabilities(
+                    notification_options=NotificationOptions(),
+                    experimental_capabilities={},
+                ),
+            ),
+        )
 
 
 if __name__ == "__main__":
-    main()
+    anyio.run(main)
